@@ -1124,67 +1124,115 @@ private:
             ImGui::Text(text(Text::VehicleEngineCondition), condition->current, condition->maximum,
                 100.0f * condition->current / condition->maximum);
         ImGui::SeparatorText(text(Text::SpawnVehicleSection));
-        if (ImGui::BeginCombo(text(Text::SpawnCategory), spawn_category_ < 0 ? text(Text::SpawnAllCategories) :
-                text(vehicle_spawn::category_name(static_cast<std::size_t>(spawn_category_))))) {
-            if (ImGui::Selectable(text(Text::SpawnAllCategories), spawn_category_ < 0)) spawn_category_ = -1;
-            for (std::size_t i = 0; i < vehicle_spawn::category_count(); ++i)
-                if (ImGui::Selectable(text(vehicle_spawn::category_name(i)), spawn_category_ == static_cast<int>(i)))
-                    spawn_category_ = static_cast<int>(i);
-            ImGui::EndCombo();
-        }
-        ImGui::InputText(text(Text::SpawnSearch), spawn_search_, sizeof(spawn_search_));
+        // larp-low-vram UI: click-through browser instead of a hidden dropdown + "type the name".
         const auto matches = [this](std::size_t index) {
             return (spawn_category_ < 0 || vehicle_spawn::preset_category(index) == static_cast<std::size_t>(spawn_category_)) &&
                 vehicle_spawn::preset_matches(index, spawn_search_);
         };
         const auto model_count = vehicle_spawn::preset_count();
-        unsigned matching_models{};
-        for (std::size_t i = 1; i < model_count; ++i)
-            if (matches(i)) ++matching_models;
-        ImGui::TextDisabled(text(Text::SpawnModelCount), matching_models,
-            static_cast<unsigned>(model_count - 1));
-        ImGui::BeginDisabled(!vehicle_spawn::runtime_catalog_available() ||
-            vehicle_spawn::runtime_catalog_refresh_pending() || vehicle_spawn::busy());
-        if (ImGui::Button(text(Text::RefreshRuntimeVehicleCatalog))) vehicle_spawn::refresh_runtime_catalog();
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!vehicle_spawn::collect_nearby_vehicle_models_available());
-        if (ImGui::Button(text(Text::CollectNearbyVehicleModels))) vehicle_spawn::collect_nearby_vehicle_models();
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (vehicle_spawn::runtime_catalog_refresh_pending()) {
-            ImGui::TextDisabled("%s", text(Text::RuntimeVehicleCatalogPending));
-        } else {
-            ImGui::TextDisabled(text(Text::RuntimeVehicleCatalogCount),
-                static_cast<unsigned>(vehicle_spawn::runtime_catalog_count()));
-        }
-        if (ImGui::BeginCombo(text(Text::SpawnModel), vehicle_spawn::preset_name(spawn_preset_, language_),
-                ImGuiComboFlags_HeightLarge)) {
-            if (ImGui::Selectable(text(Text::SpawnCurrentModel), spawn_preset_ == 0)) spawn_preset_ = 0;
-            ImGui::Separator();
-            for (std::size_t i = 1; i < model_count; ++i) {
-                if (!matches(i)) continue;
+        const bool can_spawn = vehicle_spawn::available() && !vehicle_spawn::busy() && !vehicle_spawn::unlock_pending();
+        const auto do_spawn = [this](std::size_t preset) {
+            spawn_preset_ = preset;
+            vehicle_spawn::spawn(preset, spawn_distance_, spawn_enter_vehicle_, spawn_unlocked_);
+        };
+
+        // category chips, wrapped onto as many rows as the window needs
+        {
+            const float right_edge = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            const auto& style = ImGui::GetStyle();
+            const auto chip = [&](const char* label, int value, bool first) {
+                const float width = ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0f;
+                if (!first && ImGui::GetItemRectMax().x + style.ItemSpacing.x + width < right_edge) ImGui::SameLine();
+                const bool on = spawn_category_ == value;
+                if (on) ImGui::PushStyleColor(ImGuiCol_Button, style.Colors[ImGuiCol_ButtonActive]);
+                if (ImGui::Button(label)) spawn_category_ = value;
+                if (on) ImGui::PopStyleColor();
+            };
+            ImGui::PushID("spawn-chips");
+            chip(text(Text::SpawnAllCategories), -1, true);
+            for (std::size_t i = 0; i < vehicle_spawn::category_count(); ++i) {
                 ImGui::PushID(static_cast<int>(i));
-                if (ImGui::Selectable(vehicle_spawn::preset_name(i, language_), spawn_preset_ == i)) spawn_preset_ = i;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", vehicle_spawn::preset_internal_name(i));
-                if (spawn_preset_ == i) ImGui::SetItemDefaultFocus();
+                chip(text(vehicle_spawn::category_name(i)), static_cast<int>(i), false);
                 ImGui::PopID();
             }
-            if (!matching_models) ImGui::TextDisabled("%s", text(Text::SpawnNoMatches));
-            ImGui::EndCombo();
+            ImGui::PopID();
         }
-        ImGui::TextWrapped(text(Text::SpawnSelected), vehicle_spawn::preset_name(spawn_preset_, language_));
-        ImGui::BeginDisabled(!vehicle_spawn::available() || vehicle_spawn::busy() || vehicle_spawn::unlock_pending());
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::InputTextWithHint("##spawn-search", "Search (optional) - or just click a car below",
+            spawn_search_, sizeof(spawn_search_));
+
+        std::vector<std::size_t> shown;
+        shown.reserve(model_count);
+        for (std::size_t i = 1; i < model_count; ++i)
+            if (matches(i)) shown.push_back(i);
+        ImGui::TextDisabled("%u cars shown - click to pick, DOUBLE-CLICK to spawn",
+            static_cast<unsigned>(shown.size()));
+
+        ImGui::BeginChild("##spawn-list", ImVec2(0.0f, 280.0f), ImGuiChildFlags_Borders);
+        if (ImGui::Selectable("> Copy my current / nearest car", spawn_preset_ == 0,
+                ImGuiSelectableFlags_AllowDoubleClick)) {
+            spawn_preset_ = 0;
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && can_spawn) do_spawn(0);
+        }
+        ImGui::Separator();
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(shown.size()));
+        while (clipper.Step()) {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const auto i = shown[static_cast<std::size_t>(row)];
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Selectable(vehicle_spawn::preset_name(i, language_), spawn_preset_ == i,
+                        ImGuiSelectableFlags_AllowDoubleClick)) {
+                    spawn_preset_ = i;
+                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && can_spawn) do_spawn(i);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s  (double-click to spawn)",
+                    vehicle_spawn::preset_internal_name(i));
+                ImGui::PopID();
+            }
+        }
+        if (shown.empty()) ImGui::TextDisabled("%s", text(Text::SpawnNoMatches));
+        ImGui::EndChild();
+
+        ImGui::BeginDisabled(!can_spawn);
+        char spawn_label[192];
+        std::snprintf(spawn_label, sizeof(spawn_label), "SPAWN: %s##spawn-go",
+            vehicle_spawn::preset_name(spawn_preset_, language_));
+        if (ImGui::Button(spawn_label, ImVec2(-FLT_MIN, 34.0f))) do_spawn(spawn_preset_);
+        ImGui::BeginDisabled(shown.empty());
+        if (ImGui::Button("Spawn random car from this list", ImVec2(-FLT_MIN, 0.0f)) && !shown.empty())
+            do_spawn(shown[static_cast<std::size_t>(GetTickCount64() % shown.size())]);
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+
         ImGui::BeginDisabled(!vehicle_spawn::seat_available());
         ImGui::Checkbox(text(Text::EnterSpawnedVehicle), &spawn_enter_vehicle_);
         ImGui::EndDisabled();
+        ImGui::SameLine();
         ImGui::BeginDisabled(!vehicle_spawn::unlocked_spawn_available());
         ImGui::Checkbox(text(Text::SpawnUnlocked), &spawn_unlocked_);
         ImGui::EndDisabled();
-        ImGui::SliderFloat(text(Text::SpawnDistance), &spawn_distance_, 1.0f, 50.0f, "%.0f");
-        if (ImGui::Button(text(Text::SpawnVehicle)))
-            vehicle_spawn::spawn(spawn_preset_, spawn_distance_, spawn_enter_vehicle_, spawn_unlocked_);
-        ImGui::EndDisabled();
+        ImGui::SliderFloat(text(Text::SpawnDistance), &spawn_distance_, 1.0f, 50.0f, "%.0f m ahead");
+
+        if (ImGui::TreeNode("Advanced: game's own model list")) {
+            ImGui::TextDisabled(text(Text::SpawnModelCount), static_cast<unsigned>(shown.size()),
+                static_cast<unsigned>(model_count - 1));
+            ImGui::BeginDisabled(!vehicle_spawn::runtime_catalog_available() ||
+                vehicle_spawn::runtime_catalog_refresh_pending() || vehicle_spawn::busy());
+            if (ImGui::Button(text(Text::RefreshRuntimeVehicleCatalog))) vehicle_spawn::refresh_runtime_catalog();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!vehicle_spawn::collect_nearby_vehicle_models_available());
+            if (ImGui::Button(text(Text::CollectNearbyVehicleModels))) vehicle_spawn::collect_nearby_vehicle_models();
+            ImGui::EndDisabled();
+            if (vehicle_spawn::runtime_catalog_refresh_pending()) {
+                ImGui::TextDisabled("%s", text(Text::RuntimeVehicleCatalogPending));
+            } else {
+                ImGui::TextDisabled(text(Text::RuntimeVehicleCatalogCount),
+                    static_cast<unsigned>(vehicle_spawn::runtime_catalog_count()));
+            }
+            ImGui::TreePop();
+        }
         if (vehicle_spawn::busy() && ImGui::Button(text(Text::StopVehicleSpawn))) vehicle_spawn::cancel();
         ImGui::TextWrapped("%s", text(Text::SpawnHelp));
         ImGui::TextWrapped("%s", text(Text::SpawnSpecialHelp));
