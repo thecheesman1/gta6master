@@ -446,42 +446,59 @@ private:
         ImGui::SeparatorText(text(Text::WeaponAcquireSection));
         const auto language_column = language_ == i18n::Language::English ? 0 : 1;
         const char* all_categories = text(Text::SpawnAllCategories);
-        if (ImGui::BeginCombo(text(Text::WeaponCategory),
-                weapon_category_ < 0 ? all_categories : weapon_categories[weapon_category_][language_column])) {
-            if (ImGui::Selectable(all_categories, weapon_category_ < 0)) weapon_category_ = -1;
+        // larp-low-vram UI: category buttons + visible list, double-click a weapon to get it.
+        {
+            const auto& style = ImGui::GetStyle();
+            const float right_edge = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            const auto chip = [&](const char* label, int value, bool first) {
+                const float width = ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0f;
+                if (!first && ImGui::GetItemRectMax().x + style.ItemSpacing.x + width < right_edge) ImGui::SameLine();
+                const bool on = weapon_category_ == value;
+                if (on) ImGui::PushStyleColor(ImGuiCol_Button, style.Colors[ImGuiCol_ButtonActive]);
+                if (ImGui::Button(label)) weapon_category_ = value;
+                if (on) ImGui::PopStyleColor();
+            };
+            ImGui::PushID("weapon-chips");
+            chip(all_categories, -1, true);
             for (int i = 0; i < static_cast<int>(std::size(weapon_categories)); ++i) {
-                if (ImGui::Selectable(weapon_categories[i][language_column], weapon_category_ == i))
-                    weapon_category_ = i;
+                ImGui::PushID(i);
+                chip(weapon_categories[i][language_column], i, false);
+                ImGui::PopID();
             }
-            ImGui::EndCombo();
+            ImGui::PopID();
         }
-        weapon_filter_.Draw(text(Text::WeaponSearch));
+        weapon_filter_.Draw("Search (optional)");
         const auto matches = [this](const WeaponPreset& weapon) {
             return (weapon_category_ < 0 || weapon.category == weapon_category_) &&
                 weapon_filter_.PassFilter(weapon.name);
         };
         if (selected_weapon_ && !matches(*selected_weapon_)) selected_weapon_ = nullptr;
-        if (ImGui::BeginCombo(text(Text::WeaponSelection),
-                selected_weapon_ ? selected_weapon_->name : text(Text::WeaponSelectPrompt),
-                ImGuiComboFlags_HeightLarge)) {
-            bool found = false;
-            for (const auto& weapon : weapon_presets) {
-                if (!matches(weapon)) continue;
-                found = true;
-                ImGui::PushID(&weapon);
-                if (ImGui::Selectable(weapon.name, selected_weapon_ == &weapon)) selected_weapon_ = &weapon;
-                if (selected_weapon_ == &weapon) ImGui::SetItemDefaultFocus();
-                ImGui::PopID();
-            }
-            if (!found) ImGui::TextDisabled("%s", text(Text::WeaponNoMatches));
-            ImGui::EndCombo();
-        }
         const int maximum_ammo = selected_weapon_ && selected_weapon_->category == weapon_explosive_category ? 99 : 999;
         weapon_ammo_amount_ = std::clamp(weapon_ammo_amount_, 1, maximum_ammo);
+        const bool can_give = game_features::weapon_acquisition_available() &&
+            !game_features::weapon_acquisition_pending();
+        ImGui::TextDisabled("Click to pick, DOUBLE-CLICK to get it");
+        ImGui::BeginChild("##weapon-list", ImVec2(0.0f, 220.0f), ImGuiChildFlags_Borders);
+        bool found = false;
+        for (const auto& weapon : weapon_presets) {
+            if (!matches(weapon)) continue;
+            found = true;
+            ImGui::PushID(&weapon);
+            if (ImGui::Selectable(weapon.name, selected_weapon_ == &weapon, ImGuiSelectableFlags_AllowDoubleClick)) {
+                selected_weapon_ = &weapon;
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && can_give)
+                    game_features::acquire_weapon(weapon.key, static_cast<std::uint32_t>(weapon_ammo_amount_));
+            }
+            ImGui::PopID();
+        }
+        if (!found) ImGui::TextDisabled("%s", text(Text::WeaponNoMatches));
+        ImGui::EndChild();
         ImGui::SliderInt(text(Text::WeaponAmmoAmount), &weapon_ammo_amount_, 1, maximum_ammo);
-        ImGui::BeginDisabled(!selected_weapon_ || !game_features::weapon_acquisition_available() ||
-            game_features::weapon_acquisition_pending());
-        if (ImGui::Button(text(Text::AcquireWeapon)) && selected_weapon_)
+        ImGui::BeginDisabled(!selected_weapon_ || !can_give);
+        char give_label[160];
+        std::snprintf(give_label, sizeof(give_label), "GET: %s##give-weapon",
+            selected_weapon_ ? selected_weapon_->name : "(pick a weapon above)");
+        if (ImGui::Button(give_label, ImVec2(-FLT_MIN, 32.0f)) && selected_weapon_)
             game_features::acquire_weapon(selected_weapon_->key,
                 static_cast<std::uint32_t>(weapon_ammo_amount_));
         ImGui::EndDisabled();
@@ -798,6 +815,88 @@ private:
         if (ImGui::Button(text(Text::ExplosionAhead)))
             game_features::create_explosion_ahead(world_explosion_type_);
         ImGui::EndDisabled();
+    }
+
+    // larp-low-vram: one page of big one-click buttons for the stuff you actually use.
+    void draw_quick_tab() {
+        const auto& style = ImGui::GetStyle();
+        const float cell_w = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f;
+        const ImVec2 cell(cell_w, 34.0f * dpi_scale_);
+        int column = 0;
+        const auto row_break = [&] { column = 0; };
+        const auto button = [&](const char* label, bool enabled, auto&& action, bool lit = false) {
+            if (column++ % 2) ImGui::SameLine();
+            ImGui::BeginDisabled(!enabled);
+            if (lit) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.50f, 0.33f, 1.0f));
+            if (ImGui::Button(label, cell)) action();
+            if (lit) ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+        };
+        const auto toggle = [&](const char* name, trainer_features::Toggle feature) {
+            const bool on = trainer_features::enabled(feature);
+            char label[96];
+            std::snprintf(label, sizeof(label), "%s: %s", name, on ? "ON" : "off");
+            button(label, trainer_features::available(feature),
+                [feature, on] { trainer_features::set_enabled(feature, !on); }, on);
+        };
+
+        ImGui::SeparatorText("You");
+        const bool god = game_features::invincibility_enabled();
+        button(god ? "God mode: ON" : "God mode: off", game_features::invincibility_available(),
+            [] { game_features::toggle_invincibility(); }, god);
+        button("Heal to full", game_features::health_available(), [] { game_features::restore_health(); });
+        button("Refill armour", trainer_features::armour_available(), [] { trainer_features::refill_armour(); });
+        toggle("Auto heal", trainer_features::Toggle::AutoHeal);
+        toggle("No ragdoll", trainer_features::Toggle::NoRagdoll);
+        toggle("Noclip (fly)", trainer_features::Toggle::Noclip);
+        if (trainer_features::enabled(trainer_features::Toggle::Noclip)) {
+            row_break();
+            ImGui::TextWrapped("%s", i18n::utf8(language_, Text::NoclipHelp));
+        }
+
+        row_break();
+        ImGui::SeparatorText("Cops");
+        button("Clear wanted stars", game_features::wanted_level_available(),
+            [] { game_features::clear_wanted_level(); });
+        const bool never = game_features::never_wanted_enabled();
+        button(never ? "Never wanted: ON" : "Never wanted: off",
+            game_features::never_wanted_available() && !game_features::never_wanted_pending(),
+            [] { game_features::toggle_never_wanted(); }, never);
+
+        row_break();
+        ImGui::SeparatorText("Getting around");
+        button("Teleport to map waypoint", game_features::waypoint_teleport_available(),
+            [] { game_features::teleport_to_waypoint(); });
+        button("Spawn a car (Vehicle tab)", true, [this] { open_vehicle_tab_ = true; });
+
+        row_break();
+        ImGui::SeparatorText("Weapons");
+        button("Give all weapons", game_features::weapon_collection_scan_available() &&
+            !game_features::weapon_collection_scan_pending(),
+            [] { game_features::give_largest_weapon_collection(); });
+        button("Refill ammo", game_features::ammo_refill_available(), [] { game_features::refill_current_weapon(); });
+
+        row_break();
+        ImGui::SeparatorText("Your car");
+        button("Repair car", game_features::vehicle_repair_available(),
+            [] { game_features::repair_current_vehicle(); });
+        toggle("Auto repair", trainer_features::Toggle::AutoRepair);
+        toggle("Car can't be damaged", trainer_features::Toggle::VehicleInvincible);
+        toggle("Bulletproof tyres", trainer_features::Toggle::BulletproofTyres);
+
+        row_break();
+        ImGui::SeparatorText("Time of day (one click)");
+        static constexpr struct { const char* name; int hour, minute; } times[]{
+            {"Dawn 6:00", 6, 0}, {"Morning 9:00", 9, 0}, {"Noon 12:00", 12, 0},
+            {"Afternoon 16:00", 16, 0}, {"Sunset 19:30", 19, 30}, {"Midnight 0:00", 0, 0}};
+        const float third = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x * 2.0f) / 3.0f;
+        for (int i = 0; i < static_cast<int>(std::size(times)); ++i) {
+            if (i % 3) ImGui::SameLine();
+            if (ImGui::Button(times[i].name, ImVec2(third, 28.0f * dpi_scale_)))
+                world_features::set_clock(times[i].hour, times[i].minute);
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("Everything else is still in the other tabs.");
     }
 
     void draw_player_tab() {
@@ -1621,6 +1720,10 @@ private:
             ImGui::GetContentRegionAvail().y - footer_height - ImGui::GetStyle().ItemSpacing.y);
         ImGui::BeginChild("MenuPages", ImVec2(0.0f, page_height), ImGuiChildFlags_Borders);
         if (ImGui::BeginTabBar("Sections", ImGuiTabBarFlags_FittingPolicyScroll)) {
+            if (ImGui::BeginTabItem("Quick")) {
+                draw_quick_tab();
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem(text(Text::PlayerTab))) {
                 draw_player_tab();
                 ImGui::EndTabItem();
@@ -1629,7 +1732,10 @@ private:
                 draw_attributes_tab();
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem(text(Text::VehicleTab))) {
+            const bool jump_to_vehicles = open_vehicle_tab_;
+            open_vehicle_tab_ = false;
+            if (ImGui::BeginTabItem(text(Text::VehicleTab), nullptr,
+                    jump_to_vehicles ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) {
                 draw_vehicle_tab();
                 ImGui::EndTabItem();
             }
@@ -1728,6 +1834,7 @@ private:
     int criminal_record_[2]{};
     int relationship_points_{50};
     std::size_t spawn_preset_{};
+    bool open_vehicle_tab_{};
     int spawn_category_{-1};
     char spawn_search_[128]{};
     char ped_model_name_[64]{};
