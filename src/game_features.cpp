@@ -630,21 +630,44 @@ bool shooting_modifiers_native_available() noexcept {
         kGetShapeTestResult, kSetEntityHealth, kSetEntityCoords});
 }
 
+// Camera rotation lookup learned from CptnTrainer by CptnMath
+// (https://github.com/CptnMathh/CptnTrainer).
+constexpr std::uint64_t kGetGameplayCamRot = 0xA7D6A859FDAD2D4A;
+
+// The crosshair line: `from` is the point on it level with the player, `direction`
+// is where the camera looks, up and down included.
 bool aim_ray(native_invoker::Ped ped, NativeVector3& from, NativeVector3& direction) noexcept {
     const auto position = native_invoker::invoke<NativeVector3>(kGetEntityCoords, ped, true);
     const auto camera = native_invoker::invoke<NativeVector3>(kGetFinalRenderedCamCoord);
     if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
         !std::isfinite(camera.x) || !std::isfinite(camera.y) || !std::isfinite(camera.z)) return false;
-    from = {position.x, position.y, position.z + 0.6f, 0.0f};
-    const float camera_length = std::sqrt(camera.x * camera.x + camera.y * camera.y + camera.z * camera.z);
-    if (camera_length > 0.5f && camera_length < 1.5f) {
-        direction = {camera.x / camera_length, camera.y / camera_length, camera.z / camera_length, 0.0f};
-    } else {
-        const NativeVector3 delta{from.x - camera.x, from.y - camera.y, from.z - camera.z, 0.0f};
-        const float length = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-        if (!std::isfinite(length) || length < 0.01f) return false;
-        direction = {delta.x / length, delta.y / length, delta.z / length, 0.0f};
+    const NativeVector3 head{position.x, position.y, position.z + 0.6f, 0.0f};
+    const NativeVector3 delta{head.x - camera.x, head.y - camera.y, head.z - camera.z, 0.0f};
+    const float length = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+    if (!std::isfinite(length) || length < 0.01f) return false;
+    from = head;
+    direction = {delta.x / length, delta.y / length, delta.z / length, 0.0f};
+    if (!native_invoker::find_handler(kGetGameplayCamRot)) return true;
+    const auto rotation = native_invoker::invoke<NativeVector3>(kGetGameplayCamRot, std::int32_t{2});
+    const float flat = std::hypot(delta.x, delta.y);
+    if (!std::isfinite(rotation.x) || !std::isfinite(rotation.z) || flat < 0.3f || length > 40.0f) return true;
+    // Degrees or radians, and which way yaw turns, are settled by where the camera
+    // actually is: the heading pointing from it at the player wins.
+    float best = 0.7f;
+    for (const float unit : {0.01745329252f, 1.0f}) {
+        for (const float sign : {1.0f, -1.0f}) {
+            const float x = sign * std::sin(rotation.z * unit);
+            const float y = std::cos(rotation.z * unit);
+            const float match = (x * delta.x + y * delta.y) / flat;
+            if (match <= best + 0.001f) continue;
+            best = match;
+            const float pitch = rotation.x * unit;
+            direction = {x * std::cos(pitch), y * std::cos(pitch), std::sin(pitch), 0.0f};
+        }
     }
+    const float along = delta.x * direction.x + delta.y * direction.y + delta.z * direction.z;
+    if (along > 0.0f)
+        from = {camera.x + direction.x * along, camera.y + direction.y * along, camera.z + direction.z * along, 0.0f};
     return true;
 }
 
@@ -748,6 +771,12 @@ void tick_physics_gun() noexcept {
             if (!std::isfinite(distance)) return;
             g_grab.entity = found;
             g_grab.distance = std::clamp(distance, 3.0f, 80.0f);
+            const auto rotation = native_invoker::find_handler(kGetGameplayCamRot) ?
+                native_invoker::invoke<NativeVector3>(kGetGameplayCamRot, std::int32_t{2}) : NativeVector3{};
+            char note[200];
+            sprintf_s(note, "Physics gun grab: camera rotation %.3f %.3f %.3f, aim %.3f %.3f %.3f",
+                rotation.x, rotation.y, rotation.z, direction.x, direction.y, direction.z);
+            gta6master_log::write(note);
             return;
         }
         const NativeVector3 start{from.x + direction.x, from.y + direction.y, from.z + direction.z, 0.0f};
