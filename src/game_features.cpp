@@ -230,6 +230,19 @@ std::optional<Position> g_current_target_position;
 ULONGLONG g_position_updated_at{};
 std::atomic<bool> g_one_shot_kill_enabled{};
 std::atomic<bool> g_teleport_gun_enabled{};
+constexpr std::uint64_t kIsEntityAPed = 0xD225B15A307E896E;
+constexpr std::uint64_t kIsEntityAVehicle = 0xA03313B33C26950B;
+constexpr std::uint64_t kIsEntityAnObject = 0x5C8A0210F5D85AB9;
+std::atomic<bool> g_physics_gun_enabled{};
+struct PhysicsGrab {
+    native_invoker::Entity entity{};
+    native_invoker::Ped ped{};
+    std::int32_t probe{};
+    std::uint32_t probe_frames{};
+    float distance{};
+    bool wait_for_release{};
+};
+PhysicsGrab g_grab{};
 struct ShotProbe {
     std::int32_t handle{};
     std::uint32_t result_frames{};
@@ -617,6 +630,24 @@ bool shooting_modifiers_native_available() noexcept {
         kGetShapeTestResult, kSetEntityHealth, kSetEntityCoords});
 }
 
+bool aim_ray(native_invoker::Ped ped, NativeVector3& from, NativeVector3& direction) noexcept {
+    const auto position = native_invoker::invoke<NativeVector3>(kGetEntityCoords, ped, true);
+    const auto camera = native_invoker::invoke<NativeVector3>(kGetFinalRenderedCamCoord);
+    if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
+        !std::isfinite(camera.x) || !std::isfinite(camera.y) || !std::isfinite(camera.z)) return false;
+    from = {position.x, position.y, position.z + 0.6f, 0.0f};
+    const float camera_length = std::sqrt(camera.x * camera.x + camera.y * camera.y + camera.z * camera.z);
+    if (camera_length > 0.5f && camera_length < 1.5f) {
+        direction = {camera.x / camera_length, camera.y / camera_length, camera.z / camera_length, 0.0f};
+    } else {
+        const NativeVector3 delta{from.x - camera.x, from.y - camera.y, from.z - camera.z, 0.0f};
+        const float length = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+        if (!std::isfinite(length) || length < 0.01f) return false;
+        direction = {delta.x / length, delta.y / length, delta.z / length, 0.0f};
+    }
+    return true;
+}
+
 void tick_shooting_modifiers() noexcept {
     ++g_shot_frame;
     const bool one_shot = g_one_shot_kill_enabled.load(std::memory_order_acquire);
@@ -660,21 +691,8 @@ void tick_shooting_modifiers() noexcept {
     if (!native_invoker::invoke<bool>(kIsPedShooting, ped) ||
         (g_last_shot_frame && g_shot_frame - g_last_shot_frame < 6)) return;
 
-    const auto position = native_invoker::invoke<NativeVector3>(kGetEntityCoords, ped, true);
-    const auto camera = native_invoker::invoke<NativeVector3>(kGetFinalRenderedCamCoord);
-    if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
-        !std::isfinite(camera.x) || !std::isfinite(camera.y) || !std::isfinite(camera.z)) return;
-    NativeVector3 from{position.x, position.y, position.z + 0.6f, 0.0f};
-    const float camera_length = std::sqrt(camera.x * camera.x + camera.y * camera.y + camera.z * camera.z);
-    NativeVector3 direction{};
-    if (camera_length > 0.5f && camera_length < 1.5f) {
-        direction = {camera.x / camera_length, camera.y / camera_length, camera.z / camera_length, 0.0f};
-    } else {
-        const NativeVector3 delta{from.x - camera.x, from.y - camera.y, from.z - camera.z, 0.0f};
-        const float length = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-        if (!std::isfinite(length) || length < 0.01f) return;
-        direction = {delta.x / length, delta.y / length, delta.z / length, 0.0f};
-    }
+    NativeVector3 from{}, direction{};
+    if (!aim_ray(ped, from, direction)) return;
     const NativeVector3 start{from.x + direction.x, from.y + direction.y, from.z + direction.z, 0.0f};
     const NativeVector3 end{from.x + direction.x * 150.0f,
         from.y + direction.y * 150.0f, from.z + direction.z * 150.0f, 0.0f};
@@ -682,6 +700,91 @@ void tick_shooting_modifiers() noexcept {
     const auto handle = native_invoker::invoke<std::int32_t>(kStartExpensiveShapeTest,
         start, end, std::int32_t{31}, ped, std::int32_t{0});
     if (handle) g_shot_probe = {handle, 0, ped};
+}
+
+bool key_down(int key) noexcept { return (GetAsyncKeyState(key) & 0x8000) != 0; }
+
+bool game_focused() noexcept {
+    DWORD owner{};
+    GetWindowThreadProcessId(GetForegroundWindow(), &owner);
+    return owner == GetCurrentProcessId();
+}
+
+// Hold T to grab what the camera points at, Y throws it, Z and U pull it closer or push it away.
+void tick_physics_gun() noexcept {
+    if (!g_physics_gun_enabled.load(std::memory_order_acquire) || g_stopping || !game_focused() || !key_down('T')) {
+        g_grab = {};
+        return;
+    }
+    if (g_grab.wait_for_release) return;
+    const auto ped = native_invoker::invoke<native_invoker::Ped>(kGetPlayerPed, std::int32_t{0});
+    if (!ped.IsValid() || !native_invoker::invoke<bool>(kDoesEntityExist, ped)) {
+        g_grab = {};
+        return;
+    }
+    if ((g_grab.entity.IsValid() || g_grab.probe) && !(ped == g_grab.ped)) g_grab = {};
+    NativeVector3 from{}, direction{};
+    if (!aim_ray(ped, from, direction)) return;
+
+    if (!g_grab.entity.IsValid()) {
+        if (g_grab.probe) {
+            std::int32_t hit{};
+            NativeVector3 end_position{}, surface_normal{};
+            native_invoker::Entity found{};
+            const auto state = native_invoker::invoke<std::int32_t>(kGetShapeTestResult,
+                g_grab.probe, reinterpret_cast<std::uint64_t>(&hit),
+                reinterpret_cast<std::uint64_t>(&end_position),
+                reinterpret_cast<std::uint64_t>(&surface_normal),
+                reinterpret_cast<std::uint64_t>(&found), false);
+            if (state != 2 && ++g_grab.probe_frames < 8) return;
+            g_grab.probe = 0;
+            if (state != 2 || !hit || !found.IsValid() || found == current_target(ped) || found == ped ||
+                !native_invoker::invoke<bool>(kDoesEntityExist, found)) return;
+            if (!native_invoker::invoke<bool>(kIsEntityAPed, found) &&
+                !native_invoker::invoke<bool>(kIsEntityAVehicle, found) &&
+                !native_invoker::invoke<bool>(kIsEntityAnObject, found)) return;
+            const auto position = native_invoker::invoke<NativeVector3>(kGetEntityCoords, found, false);
+            const float distance = std::hypot(position.x - from.x, position.y - from.y, position.z - from.z);
+            if (!std::isfinite(distance)) return;
+            g_grab.entity = found;
+            g_grab.distance = std::clamp(distance, 3.0f, 80.0f);
+            return;
+        }
+        const NativeVector3 start{from.x + direction.x, from.y + direction.y, from.z + direction.z, 0.0f};
+        const NativeVector3 end{from.x + direction.x * 80.0f,
+            from.y + direction.y * 80.0f, from.z + direction.z * 80.0f, 0.0f};
+        const auto handle = native_invoker::invoke<std::int32_t>(kStartExpensiveShapeTest,
+            start, end, std::int32_t{31}, ped, std::int32_t{0});
+        if (handle) g_grab = {{}, ped, handle, 0, 0.0f, false};
+        return;
+    }
+
+    if (!native_invoker::invoke<bool>(kDoesEntityExist, g_grab.entity)) {
+        g_grab = {};
+        return;
+    }
+    if (key_down('Y')) {
+        native_invoker::invoke<void>(kSetEntityVelocity, g_grab.entity,
+            NativeVector3{direction.x * 50.0f, direction.y * 50.0f, direction.z * 50.0f + 5.0f, 0.0f});
+        g_grab = {};
+        g_grab.wait_for_release = true;
+        return;
+    }
+    if (key_down('Z')) g_grab.distance = (std::max)(2.0f, g_grab.distance - 0.3f);
+    if (key_down('U')) g_grab.distance = (std::min)(80.0f, g_grab.distance + 0.3f);
+    const auto position = native_invoker::invoke<NativeVector3>(kGetEntityCoords, g_grab.entity, false);
+    NativeVector3 velocity{(from.x + direction.x * g_grab.distance - position.x) * 8.0f,
+        (from.y + direction.y * g_grab.distance - position.y) * 8.0f,
+        (from.z + direction.z * g_grab.distance - position.z) * 8.0f, 0.0f};
+    const float speed = std::hypot(velocity.x, velocity.y, velocity.z);
+    if (!std::isfinite(speed)) return;
+    if (speed > 40.0f) {
+        const float scale = 40.0f / speed;
+        velocity.x *= scale;
+        velocity.y *= scale;
+        velocity.z *= scale;
+    }
+    native_invoker::invoke<void>(kSetEntityVelocity, g_grab.entity, velocity);
 }
 
 void stop_vehicle_burnout() noexcept {
@@ -771,6 +874,7 @@ void tick() {
     player_progress::tick();
     trainer_features::tick();
     tick_shooting_modifiers();
+    tick_physics_gun();
     if (g_auto_waypoint_reset_requested.exchange(false, std::memory_order_acq_rel)) {
         g_auto_waypoint_last_check = 0;
         g_auto_waypoint_last_target.reset();
@@ -1051,6 +1155,8 @@ bool shutdown() {
         g_one_shot_kill_enabled.store(false, std::memory_order_release);
         g_teleport_gun_enabled.store(false, std::memory_order_release);
         g_shot_probe = {};
+        g_physics_gun_enabled.store(false, std::memory_order_release);
+        g_grab = {};
         g_auto_waypoint_enabled.store(false, std::memory_order_release);
         g_auto_waypoint_reset_requested.store(true, std::memory_order_release);
         g_auto_walk_enabled.store(false, std::memory_order_release);
@@ -1672,6 +1778,21 @@ bool one_shot_kill_enabled() noexcept {
 bool set_one_shot_kill_enabled(bool enabled) noexcept {
     if (enabled && !shooting_modifiers_available()) return false;
     g_one_shot_kill_enabled.store(enabled, std::memory_order_release);
+    return true;
+}
+
+bool physics_gun_available() noexcept {
+    return shooting_modifiers_native_available() &&
+        handlers_available({kSetEntityVelocity, kGetVehiclePedIsIn, kIsEntityAPed, kIsEntityAVehicle, kIsEntityAnObject});
+}
+
+bool physics_gun_enabled() noexcept {
+    return g_physics_gun_enabled.load(std::memory_order_acquire);
+}
+
+bool set_physics_gun_enabled(bool enabled) noexcept {
+    if (enabled && !physics_gun_available()) return false;
+    g_physics_gun_enabled.store(enabled, std::memory_order_release);
     return true;
 }
 

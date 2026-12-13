@@ -848,6 +848,9 @@ private:
         button("Refill armour", trainer_features::armour_available(), [] { trainer_features::refill_armour(); });
         toggle("Auto heal", trainer_features::Toggle::AutoHeal);
         toggle("No ragdoll", trainer_features::Toggle::NoRagdoll);
+        const bool physgun = game_features::physics_gun_enabled();
+        button(physgun ? "Physics gun: ON" : "Physics gun: off", game_features::physics_gun_available() || physgun,
+            [physgun] { game_features::set_physics_gun_enabled(!physgun); }, physgun);
         toggle("Noclip (fly)", trainer_features::Toggle::Noclip);
         if (trainer_features::enabled(trainer_features::Toggle::Noclip)) {
             row_break();
@@ -969,6 +972,11 @@ private:
         ImGui::BeginDisabled(!shooting_modifiers_available && !teleport_gun);
         if (ImGui::Checkbox(text(Text::TeleportGun), &teleport_gun))
             game_features::set_teleport_gun_enabled(teleport_gun);
+        ImGui::EndDisabled();
+        bool physics_gun = game_features::physics_gun_enabled();
+        ImGui::BeginDisabled(!game_features::physics_gun_available() && !physics_gun);
+        if (ImGui::Checkbox(text(Text::PhysicsGun), &physics_gun))
+            game_features::set_physics_gun_enabled(physics_gun);
         ImGui::EndDisabled();
         bool auto_walk = game_features::auto_walk_enabled();
         ImGui::BeginDisabled(!game_features::auto_walk_available());
