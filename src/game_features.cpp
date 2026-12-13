@@ -241,6 +241,8 @@ struct PhysicsGrab {
     std::uint32_t probe_frames{};
     float distance{};
     bool wait_for_release{};
+    NativeVector3 hold{};
+    std::uint32_t frames{};
 };
 PhysicsGrab g_grab{};
 struct ShotProbe {
@@ -634,40 +636,28 @@ bool shooting_modifiers_native_available() noexcept {
 // (https://github.com/CptnMathh/CptnTrainer).
 constexpr std::uint64_t kGetGameplayCamRot = 0xA7D6A859FDAD2D4A;
 
-// The crosshair line: `from` is the point on it level with the player, `direction`
-// is where the camera looks, up and down included.
+// The crosshair line: `direction` is where the camera looks, `from` a point on it
+// level with the player. The rotation is in radians; it works in first person too.
 bool aim_ray(native_invoker::Ped ped, NativeVector3& from, NativeVector3& direction) noexcept {
+    if (!native_invoker::find_handler(kGetGameplayCamRot)) return false;
     const auto position = native_invoker::invoke<NativeVector3>(kGetEntityCoords, ped, true);
-    const auto camera = native_invoker::invoke<NativeVector3>(kGetFinalRenderedCamCoord);
-    if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
-        !std::isfinite(camera.x) || !std::isfinite(camera.y) || !std::isfinite(camera.z)) return false;
-    const NativeVector3 head{position.x, position.y, position.z + 0.6f, 0.0f};
-    const NativeVector3 delta{head.x - camera.x, head.y - camera.y, head.z - camera.z, 0.0f};
-    const float length = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-    if (!std::isfinite(length) || length < 0.01f) return false;
-    from = head;
-    direction = {delta.x / length, delta.y / length, delta.z / length, 0.0f};
-    if (!native_invoker::find_handler(kGetGameplayCamRot)) return true;
     const auto rotation = native_invoker::invoke<NativeVector3>(kGetGameplayCamRot, std::int32_t{2});
-    const float flat = std::hypot(delta.x, delta.y);
-    if (!std::isfinite(rotation.x) || !std::isfinite(rotation.z) || flat < 0.3f || length > 40.0f) return true;
-    // Degrees or radians, and which way yaw turns, are settled by where the camera
-    // actually is: the heading pointing from it at the player wins.
-    float best = 0.7f;
-    for (const float unit : {0.01745329252f, 1.0f}) {
-        for (const float sign : {1.0f, -1.0f}) {
-            const float x = sign * std::sin(rotation.z * unit);
-            const float y = std::cos(rotation.z * unit);
-            const float match = (x * delta.x + y * delta.y) / flat;
-            if (match <= best + 0.001f) continue;
-            best = match;
-            const float pitch = rotation.x * unit;
-            direction = {x * std::cos(pitch), y * std::cos(pitch), std::sin(pitch), 0.0f};
-        }
+    if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
+        !std::isfinite(rotation.x) || !std::isfinite(rotation.z)) return false;
+    const float level = std::cos(rotation.x);
+    direction = {-std::sin(rotation.z) * level, std::cos(rotation.z) * level, std::sin(rotation.x), 0.0f};
+    from = {position.x, position.y, position.z + 0.6f, 0.0f};
+    // The reported camera place is only trusted when it sits behind the player
+    // along that same line; otherwise the ray starts at the head.
+    const auto camera = native_invoker::invoke<NativeVector3>(kGetFinalRenderedCamCoord);
+    const NativeVector3 delta{from.x - camera.x, from.y - camera.y, from.z - camera.z, 0.0f};
+    const float length = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+    if (std::isfinite(length) && length > 0.5f && length < 15.0f) {
+        const float along = delta.x * direction.x + delta.y * direction.y + delta.z * direction.z;
+        if (along > 0.9f * length)
+            from = {camera.x + direction.x * along, camera.y + direction.y * along,
+                camera.z + direction.z * along, 0.0f};
     }
-    const float along = delta.x * direction.x + delta.y * direction.y + delta.z * direction.z;
-    if (along > 0.0f)
-        from = {camera.x + direction.x * along, camera.y + direction.y * along, camera.z + direction.z * along, 0.0f};
     return true;
 }
 
@@ -771,15 +761,17 @@ void tick_physics_gun() noexcept {
             if (!std::isfinite(distance)) return;
             g_grab.entity = found;
             g_grab.distance = std::clamp(distance, 3.0f, 80.0f);
-            const auto rotation = native_invoker::find_handler(kGetGameplayCamRot) ?
-                native_invoker::invoke<NativeVector3>(kGetGameplayCamRot, std::int32_t{2}) : NativeVector3{};
+            g_grab.hold = {position.x, position.y, position.z, 0.0f};
             char note[200];
-            sprintf_s(note, "Physics gun grab: camera rotation %.3f %.3f %.3f, aim %.3f %.3f %.3f",
-                rotation.x, rotation.y, rotation.z, direction.x, direction.y, direction.z);
+            sprintf_s(note, "Physics gun grab: %s at %.1f %.1f %.1f, %.1f m away, aim %.3f %.3f %.3f",
+                native_invoker::invoke<bool>(kIsEntityAPed, found) ? "ped" :
+                    native_invoker::invoke<bool>(kIsEntityAVehicle, found) ? "vehicle" : "object",
+                position.x, position.y, position.z, distance, direction.x, direction.y, direction.z);
             gta6master_log::write(note);
             return;
         }
-        const NativeVector3 start{from.x + direction.x, from.y + direction.y, from.z + direction.z, 0.0f};
+        const NativeVector3 start{from.x + direction.x * 1.5f, from.y + direction.y * 1.5f,
+            from.z + direction.z * 1.5f, 0.0f};
         const NativeVector3 end{from.x + direction.x * 80.0f,
             from.y + direction.y * 80.0f, from.z + direction.z * 80.0f, 0.0f};
         const auto handle = native_invoker::invoke<std::int32_t>(kStartExpensiveShapeTest,
@@ -801,19 +793,25 @@ void tick_physics_gun() noexcept {
     }
     if (key_down('Z')) g_grab.distance = (std::max)(2.0f, g_grab.distance - 0.3f);
     if (key_down('U')) g_grab.distance = (std::min)(80.0f, g_grab.distance + 0.3f);
-    const auto position = native_invoker::invoke<NativeVector3>(kGetEntityCoords, g_grab.entity, false);
-    NativeVector3 velocity{(from.x + direction.x * g_grab.distance - position.x) * 8.0f,
-        (from.y + direction.y * g_grab.distance - position.y) * 8.0f,
-        (from.z + direction.z * g_grab.distance - position.z) * 8.0f, 0.0f};
-    const float speed = std::hypot(velocity.x, velocity.y, velocity.z);
-    if (!std::isfinite(speed)) return;
-    if (speed > 40.0f) {
-        const float scale = 40.0f / speed;
-        velocity.x *= scale;
-        velocity.y *= scale;
-        velocity.z *= scale;
+    const NativeVector3 want{from.x + direction.x * g_grab.distance,
+        from.y + direction.y * g_grab.distance, from.z + direction.z * g_grab.distance, 0.0f};
+    g_grab.hold.x += (want.x - g_grab.hold.x) * 0.35f;
+    g_grab.hold.y += (want.y - g_grab.hold.y) * 0.35f;
+    g_grab.hold.z += (want.z - g_grab.hold.z) * 0.35f;
+    if (!std::isfinite(g_grab.hold.x) || !std::isfinite(g_grab.hold.y) || !std::isfinite(g_grab.hold.z)) {
+        g_grab = {};
+        return;
     }
-    native_invoker::invoke<void>(kSetEntityVelocity, g_grab.entity, velocity);
+    native_invoker::invoke<void>(kSetEntityCoords, g_grab.entity, g_grab.hold,
+        false, false, false, false, -1.0f);
+    native_invoker::invoke<void>(kSetEntityVelocity, g_grab.entity, NativeVector3{0.0f, 0.0f, -0.1f, 0.0f});
+    if (++g_grab.frames == 30) {
+        const auto now = native_invoker::invoke<NativeVector3>(kGetEntityCoords, g_grab.entity, false);
+        char note[200];
+        sprintf_s(note, "Physics gun held 30 frames: wanted %.1f %.1f %.1f, it is at %.1f %.1f %.1f",
+            g_grab.hold.x, g_grab.hold.y, g_grab.hold.z, now.x, now.y, now.z);
+        gta6master_log::write(note);
+    }
 }
 
 void stop_vehicle_burnout() noexcept {
