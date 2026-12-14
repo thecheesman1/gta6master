@@ -246,6 +246,9 @@ struct PhysicsGrab {
     bool wait_for_release{};
     NativeVector3 hold{};
     std::uint32_t frames{};
+    bool wide_probe{};      // second look with every shape-test flag, for bodies the first one misses
+    std::uint32_t stuck{};  // frames a dragged ped has not followed (corpses ignore velocity)
+    bool placed{};          // give up dragging and carry it by position
 };
 PhysicsGrab g_grab{};
 struct ShotProbe {
@@ -754,11 +757,25 @@ void tick_physics_gun() noexcept {
                 reinterpret_cast<std::uint64_t>(&found), false);
             if (state != 2 && ++g_grab.probe_frames < 8) return;
             g_grab.probe = 0;
-            if (state != 2 || !hit || !found.IsValid() || found == current_target(ped) || found == ped ||
-                !native_invoker::invoke<bool>(kDoesEntityExist, found)) return;
-            if (!native_invoker::invoke<bool>(kIsEntityAPed, found) &&
-                !native_invoker::invoke<bool>(kIsEntityAVehicle, found) &&
-                !native_invoker::invoke<bool>(kIsEntityAnObject, found)) return;
+            const bool usable = state == 2 && hit && found.IsValid() && !(found == current_target(ped)) &&
+                !(found == ped) && native_invoker::invoke<bool>(kDoesEntityExist, found) &&
+                (native_invoker::invoke<bool>(kIsEntityAPed, found) ||
+                 native_invoker::invoke<bool>(kIsEntityAVehicle, found) ||
+                 native_invoker::invoke<bool>(kIsEntityAnObject, found));
+            if (!usable) {
+                // Bodies lying on the ground can be missed by the normal flags: look once more with all of them.
+                if (!g_grab.wide_probe) {
+                    const NativeVector3 start{from.x + direction.x * 1.5f, from.y + direction.y * 1.5f,
+                        from.z + direction.z * 1.5f, 0.0f};
+                    const NativeVector3 end{from.x + direction.x * 80.0f,
+                        from.y + direction.y * 80.0f, from.z + direction.z * 80.0f, 0.0f};
+                    g_grab.probe = native_invoker::invoke<std::int32_t>(kStartExpensiveShapeTest,
+                        start, end, std::int32_t{-1}, ped, std::int32_t{0});
+                    g_grab.probe_frames = 0;
+                    g_grab.wide_probe = true;
+                }
+                return;
+            }
             const auto position = native_invoker::invoke<NativeVector3>(kGetEntityCoords, found, false);
             const float distance = std::hypot(position.x - from.x, position.y - from.y, position.z - from.z);
             if (!std::isfinite(distance)) return;
@@ -808,10 +825,17 @@ void tick_physics_gun() noexcept {
     // People and animals are dragged by velocity so their limbs hang loose; teleporting them every frame
     // freezes the pose. Everything else, and anything left far behind, is placed directly.
     bool dragged = false;
-    if (native_invoker::invoke<bool>(kIsEntityAPed, g_grab.entity)) {
+    if (!g_grab.placed && native_invoker::invoke<bool>(kIsEntityAPed, g_grab.entity)) {
         const auto at = native_invoker::invoke<NativeVector3>(kGetEntityCoords, g_grab.entity, false);
         const NativeVector3 gap{g_grab.hold.x - at.x, g_grab.hold.y - at.y, g_grab.hold.z - at.z, 0.0f};
-        if (std::hypot(gap.x, gap.y, gap.z) < 10.0f) {
+        const float gap_length = std::hypot(gap.x, gap.y, gap.z);
+        // A corpse ignores velocity: if it will not follow for half a second, carry it by position instead.
+        g_grab.stuck = gap_length > 1.5f ? g_grab.stuck + 1 : 0;
+        if (g_grab.stuck > 30) {
+            g_grab.placed = true;
+            gta6master_log::write("Physics gun: ped would not follow the drag, carrying it by position.");
+        }
+        if (!g_grab.placed && gap_length < 10.0f) {
             const NativeVector3 pull{gap.x * 8.0f, gap.y * 8.0f, gap.z * 8.0f, 0.0f};
             const bool shove = g_grab.frames % 10 == 0 &&
                 native_invoker::find_handler(kSetPedCanRagdoll) &&
