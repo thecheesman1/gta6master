@@ -50,6 +50,9 @@ constexpr std::uint64_t kGetWaypointCoords = 0x3C0878C4D64CF2F8;
 constexpr std::uint64_t kSetWaypointOff = 0xFDF2CBC60573BE17;
 constexpr std::uint64_t kGetVehiclePedIsIn = 0xE5D157829F6B52FE;
 constexpr std::uint64_t kSetEntityVelocity = 0x91692E90E3664484;
+// Both hashes and the knock-limp call order: CptnMath, CptnTrainer (https://github.com/CptnMathh/CptnTrainer).
+constexpr std::uint64_t kSetPedCanRagdoll = 0xA95AB1D54ED7C88F;
+constexpr std::uint64_t kApplyForceToEntityCom = 0xACCB24C8CE258313;
 constexpr std::uint64_t kGetEntityForwardVector = 0xA44F6468DBED263F;
 constexpr std::uint64_t kAddExplosion = 0x6256DACF8290A709;
 constexpr std::uint64_t kSetVehicleForwardSpeed = 0x60ED09180606D50B;
@@ -802,9 +805,29 @@ void tick_physics_gun() noexcept {
         g_grab = {};
         return;
     }
-    native_invoker::invoke<void>(kSetEntityCoords, g_grab.entity, g_grab.hold,
-        false, false, false, false, -1.0f);
-    native_invoker::invoke<void>(kSetEntityVelocity, g_grab.entity, NativeVector3{0.0f, 0.0f, -0.1f, 0.0f});
+    // People and animals are dragged by velocity so their limbs hang loose; teleporting them every frame
+    // freezes the pose. Everything else, and anything left far behind, is placed directly.
+    bool dragged = false;
+    if (native_invoker::invoke<bool>(kIsEntityAPed, g_grab.entity)) {
+        const auto at = native_invoker::invoke<NativeVector3>(kGetEntityCoords, g_grab.entity, false);
+        const NativeVector3 gap{g_grab.hold.x - at.x, g_grab.hold.y - at.y, g_grab.hold.z - at.z, 0.0f};
+        if (std::hypot(gap.x, gap.y, gap.z) < 10.0f) {
+            const NativeVector3 pull{gap.x * 8.0f, gap.y * 8.0f, gap.z * 8.0f, 0.0f};
+            const bool shove = g_grab.frames % 10 == 0 &&
+                native_invoker::find_handler(kSetPedCanRagdoll) &&
+                native_invoker::find_handler(kApplyForceToEntityCom);
+            if (shove) native_invoker::invoke<void>(kSetPedCanRagdoll, g_grab.entity, true);
+            native_invoker::invoke<void>(kSetEntityVelocity, g_grab.entity, pull);
+            if (shove) native_invoker::invoke<void>(kApplyForceToEntityCom, g_grab.entity, std::int32_t{1},
+                NativeVector3{0.0f, 0.0f, -1.0f, 0.0f}, false, false, true, false);
+            dragged = true;
+        }
+    }
+    if (!dragged) {
+        native_invoker::invoke<void>(kSetEntityCoords, g_grab.entity, g_grab.hold,
+            false, false, false, false, -1.0f);
+        native_invoker::invoke<void>(kSetEntityVelocity, g_grab.entity, NativeVector3{0.0f, 0.0f, -0.1f, 0.0f});
+    }
     if (++g_grab.frames == 30) {
         const auto now = native_invoker::invoke<NativeVector3>(kGetEntityCoords, g_grab.entity, false);
         char note[200];
