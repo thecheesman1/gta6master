@@ -249,6 +249,8 @@ struct PhysicsGrab {
     bool wide_probe{};      // second look with every shape-test flag, for bodies the first one misses
     std::uint32_t stuck{};  // frames a dragged ped has not followed (corpses ignore velocity)
     bool placed{};          // give up dragging and carry it by position
+    NativeVector3 last_at{};  // where the dragged ped was last frame
+    std::uint32_t still{};    // frames a dragged ped has not moved at all (corpses)
 };
 PhysicsGrab g_grab{};
 struct ShotProbe {
@@ -829,9 +831,14 @@ void tick_physics_gun() noexcept {
         const auto at = native_invoker::invoke<NativeVector3>(kGetEntityCoords, g_grab.entity, false);
         const NativeVector3 gap{g_grab.hold.x - at.x, g_grab.hold.y - at.y, g_grab.hold.z - at.z, 0.0f};
         const float gap_length = std::hypot(gap.x, gap.y, gap.z);
-        // A corpse ignores velocity: if it will not follow for half a second, carry it by position instead.
+        // A corpse ignores velocity: if it will not follow (left far behind, or not moving at all while
+        // the hold point is elsewhere), carry it by position instead.
         g_grab.stuck = gap_length > 1.5f ? g_grab.stuck + 1 : 0;
-        if (g_grab.stuck > 30) {
+        const float moved = g_grab.frames == 0 ? 1.0f :
+            std::hypot(at.x - g_grab.last_at.x, at.y - g_grab.last_at.y, at.z - g_grab.last_at.z);
+        g_grab.last_at = at;
+        g_grab.still = (moved < 0.05f && gap_length > 0.3f) ? g_grab.still + 1 : 0;
+        if (g_grab.stuck > 30 || g_grab.still > 15) {
             g_grab.placed = true;
             gta6master_log::write("Physics gun: ped would not follow the drag, carrying it by position.");
         }
